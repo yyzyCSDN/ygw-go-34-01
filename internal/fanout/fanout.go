@@ -41,14 +41,16 @@ func New(subs *subscription.TopicRegistry, sessions *session.SessionRegistry, me
 
 // Dispatch delivers one batch of events to the topic's subscribers. The
 // subscriber snapshot is taken once at the start of the batch so a
-// subscription that joins mid-batch never receives a partial batch.
+// subscription that joins mid-batch never receives a partial batch: it
+// either waits for the next batch or receives the whole batch from the
+// start, but it never starts halfway through.
 func (f *Fanout) Dispatch(ctx context.Context, topic string, events []model.Event) error {
+	sessions := f.takeSnapshot(topic)
+	if len(sessions) == 0 {
+		return nil
+	}
 	var firstErr error
 	for _, ev := range events {
-		sessions := f.subs.Subscribers(topic)
-		if len(sessions) == 0 {
-			continue
-		}
 		for _, sid := range sessions {
 			if err := f.deliver(ctx, sid, ev); err != nil && firstErr == nil {
 				firstErr = err
