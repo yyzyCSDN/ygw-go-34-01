@@ -97,14 +97,20 @@ func (s *Session) Tracker() *ack.Tracker {
 	return s.tracker
 }
 
-// Reconnect attaches a new transport to the session. Confirmation state
-// is reset so the delivery position starts over from a clean window.
+// Reconnect attaches a new transport to the session. The confirmation
+// tracker is reset so the delivery position starts over from a clean
+// window; reusing the pre-disconnect ack counters would shift the
+// resume position and cause duplicates or skipped events.
 func (s *Session) Reconnect(c conn.Conn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Reuse the existing writer, confirmation tracker and state; only
-	// the transport is swapped.
+	// Swap the transport and start a fresh confirmation tracker so the
+	// new session incarnation never reuses the stale ack window.
 	s.conn = c
+	s.tracker.Reset()
+	s.epoch = s.tracker.Epoch()
+	s.replaying = false
+	s.buffer = nil
 }
 
 // BeginClose transitions active or suspected connections to closing.

@@ -85,11 +85,18 @@ func (t *Tracker) Owner() model.SessionID {
 	return t.owner
 }
 
-// Reset clears all state and bumps the incarnation epoch so a stale
-// tracker can never be mistaken for a fresh one.
+// Reset clears all confirmation state and bumps the incarnation
+// epoch so a tracker from before the reconnect can never be mistaken
+// for a fresh one. The confirmed position and pending set are wiped so
+// the new session incarnation resumes delivery from a clean window
+// instead of reusing the pre-disconnect ack counters, which would shift
+// the delivery position and cause duplicates or skipped events.
 func (t *Tracker) Reset() {
-	// The confirmation position is intentionally preserved across
-	// reconnects so no sequence is handed out twice.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.acked = 0
+	t.pending = make(map[int64]struct{})
+	t.epoch++
 }
 
 // Epoch identifies the tracker incarnation; it changes on every Reset.
