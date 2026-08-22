@@ -43,10 +43,13 @@ func (t *TopicRegistry) Unsubscribe(sid model.SessionID, topic string) {
 
 // DeleteTopic removes the topic from the tree and the membership
 // registry, and bumps its version so cached fanout snapshots are
-// discarded.
+// discarded immediately. Without the bump, fanout keeps distributing
+// to the pre-deletion subscriber snapshot even though the registry is
+// already empty.
 func (t *TopicRegistry) DeleteTopic(topic string) {
 	t.tree.Delete(topic)
 	t.reg.ClearTopic(topic)
+	t.bump(topic)
 }
 
 // Subscribers returns the sessions currently bound to a topic.

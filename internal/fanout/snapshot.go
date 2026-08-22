@@ -16,15 +16,21 @@ type CacheStats struct {
 }
 
 // takeSnapshot returns the subscribers of a topic, reusing the cache
-// only while the topic version is unchanged.
+// only while the topic version is unchanged. When the version has
+// moved on — for example after a topic deletion — the cached snapshot
+// is discarded and rebuilt so fanout never distributes against a
+// stale, pre-deletion subscriber list.
 func (f *Fanout) takeSnapshot(topic string) []model.SessionID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if entry, ok := f.cache[topic]; ok {
+	current := f.subs.Version(topic)
+	if entry, ok := f.cache[topic]; ok && entry.version == current {
+		f.hits++
 		return entry.sessions
 	}
+	f.misses++
 	sessions := f.subs.SnapshotBatch(topic)
-	f.cache[topic] = snapshotEntry{version: f.subs.Version(topic), sessions: sessions}
+	f.cache[topic] = snapshotEntry{version: current, sessions: sessions}
 	return sessions
 }
 
