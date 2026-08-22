@@ -32,19 +32,20 @@ func DefaultConfig() Config {
 
 // Session is the server-side view of one client connection.
 type Session struct {
-	mu        sync.Mutex
-	id        model.SessionID
-	state     model.ConnState
-	conn      conn.Conn
-	writer    *Writer
-	tracker   *ack.Tracker
-	flow      *flow.Limiter
-	cfg       Config
-	epoch     uint64
-	topics    map[string]struct{}
-	replaying bool
-	buffer    []model.Event
-	closedCh  chan struct{}
+	mu          sync.Mutex
+	id          model.SessionID
+	state       model.ConnState
+	conn        conn.Conn
+	writer      *Writer
+	tracker     *ack.Tracker
+	flow        *flow.Limiter
+	cfg         Config
+	epoch       uint64
+	topics      map[string]struct{}
+	replaying   bool
+	replayOwned bool
+	buffer      []model.Event
+	closedCh    chan struct{}
 }
 
 // New creates a session bound to a transport connection.
@@ -98,7 +99,10 @@ func (s *Session) Tracker() *ack.Tracker {
 }
 
 // Reconnect attaches a new transport to the session. Confirmation state
-// is reset so the delivery position starts over from a clean window.
+// is reset so the delivery position starts over from a clean window. The
+// replay window is pre-opened so any live event that arrives before the
+// resumer takes over is buffered instead of racing ahead of the
+// about-to-be-replayed missed events.
 func (s *Session) Reconnect(c conn.Conn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,7 +112,8 @@ func (s *Session) Reconnect(c conn.Conn) {
 	s.epoch = s.tracker.Epoch()
 	s.flow = flow.NewLimiter(flow.Policy{Rate: s.cfg.Rate, Burst: s.cfg.Burst})
 	s.state = model.ConnActive
-	s.replaying = false
+	s.replaying = true
+	s.replayOwned = false
 	s.buffer = nil
 	s.closedCh = make(chan struct{})
 }
@@ -142,6 +147,7 @@ func (s *Session) FinishClose() {
 	s.mu.Lock()
 	s.state = model.ConnClosed
 	s.replaying = false
+	s.replayOwned = false
 	s.buffer = nil
 	s.mu.Unlock()
 	s.writer.Shutdown()
@@ -201,18 +207,27 @@ func (s *Session) ResumeFrom() int64 {
 }
 
 // BeginReplay opens the ordered replay window. Live deliveries are
-// buffered until EndReplay so replay events always arrive first.
+// buffered until EndReplay so replay events always arrive first. A
+// reconnect pre-opens the window; a resumer takes over such a pre-opened
+// window instead of failing, while an already-owned window is left
+// untouched to guard against concurrent replays. Taking over a
+// pre-opened window preserves any live events already buffered in it so
+// they are still flushed after the replayed events.
 func (s *Session) BeginReplay() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state == model.ConnClosing || s.state == model.ConnClosed {
 		return false
 	}
-	if s.replaying {
+	if s.replaying && s.replayOwned {
 		return false
 	}
+	takingOver := s.replaying
 	s.replaying = true
-	s.buffer = nil
+	s.replayOwned = true
+	if !takingOver {
+		s.buffer = nil
+	}
 	return true
 }
 
@@ -227,15 +242,20 @@ func (s *Session) ReplayWrite(ev model.Event) error {
 }
 
 // EndReplay closes the replay window and flushes buffered live events
-// behind the replay events.
+// behind the replay events. A flushed event is recorded with the tracker
+// only when the writer accepted it, mirroring the live Deliver path, so
+// the confirmation state stays consistent with what was actually sent.
 func (s *Session) EndReplay() {
 	s.mu.Lock()
 	flush := s.buffer
 	s.replaying = false
+	s.replayOwned = false
 	s.buffer = nil
 	s.mu.Unlock()
 	for _, ev := range flush {
-		_ = s.writer.Enqueue(ev)
+		if err := s.writer.Enqueue(ev); err == nil {
+			s.tracker.Record(ev.Sequence, true)
+		}
 	}
 }
 
@@ -244,6 +264,28 @@ func (s *Session) InReplay() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.replaying
+}
+
+// CancelReplay closes a pre-opened replay window that no resumer has
+// taken over, flushing any live events buffered while the window was
+// open. It is a no-op once a resumer owns the window, since EndReplay
+// is responsible for flushing then.
+func (s *Session) CancelReplay() {
+	s.mu.Lock()
+	if !s.replaying || s.replayOwned {
+		s.mu.Unlock()
+		return
+	}
+	flush := s.buffer
+	s.replaying = false
+	s.replayOwned = false
+	s.buffer = nil
+	s.mu.Unlock()
+	for _, ev := range flush {
+		if err := s.writer.Enqueue(ev); err == nil {
+			s.tracker.Record(ev.Sequence, true)
+		}
+	}
 }
 
 // Subscribe records a local topic binding for the session.

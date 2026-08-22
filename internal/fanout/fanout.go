@@ -79,7 +79,11 @@ func (f *Fanout) deliver(ctx context.Context, sid model.SessionID, ev model.Even
 	if sess == nil {
 		return errNoSession(sid)
 	}
-	if err := sess.Writer().Enqueue(ev); err != nil {
+	// Route live traffic through the session's ordered delivery path so
+	// that, while a replay window is open after a reconnect, live events
+	// are buffered behind the replayed (missed) events instead of racing
+	// them into the writer queue.
+	if err := sess.Deliver(ev); err != nil {
 		return err
 	}
 	f.metrics.Delivered()

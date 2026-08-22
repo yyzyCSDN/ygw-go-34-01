@@ -23,20 +23,23 @@ func New(source EventSource) *Resumer {
 }
 
 // Replay replays every committed event after the session's confirmed
-// position. The replay window guarantees replayed events are delivered
-// before any live event that arrives in the meantime.
+// position. The whole replay runs inside the session's replay window so
+// every live event that arrives in the meantime is buffered behind the
+// replayed events: replay events are enqueued first and only then is the
+// buffered live traffic flushed. This merges the replay and live paths
+// into a single ordered delivery path where old events always precede
+// new ones.
 func (r *Resumer) Replay(sess *session.Session) error {
-	events, err := r.fetchSince(sess.ResumeFrom())
-	if err != nil {
-		return err
-	}
-	if len(events) == 0 {
-		return nil
-	}
-	for _, ev := range events {
-		if err := sess.ReplayWrite(ev); err != nil {
+	return ReplayWindow(sess, func() error {
+		events, err := r.fetchSince(sess.ResumeFrom())
+		if err != nil {
 			return err
 		}
-	}
-	return nil
+		for _, ev := range events {
+			if err := sess.ReplayWrite(ev); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

@@ -160,8 +160,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			if err := s.resumer.Replay(sess); err != nil && err != resume.ErrAlreadyReplaying {
 				log.Printf("replay for %s failed: %v", sid, err)
+				// On failure the pre-opened window would otherwise hold
+				// live events forever; release it so traffic resumes.
+				sess.CancelReplay()
 			}
 		}()
+	} else {
+		// No resumer configured: release the pre-opened window so live
+		// traffic is not buffered behind a replay that will never run.
+		sess.CancelReplay()
 	}
 }
 
